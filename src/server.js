@@ -6,6 +6,7 @@ const sanitizeHtml = require('sanitize-html');
 const crypto = require('node:crypto');
 const path = require('node:path');
 const { openDb, verifyPassword } = require('./db');
+const { htmlToMarkdown, htmlToStandaloneDocument, safeFilename } = require('./export');
 
 const MAX_UPLOAD_BYTES = 5 * 1024 * 1024;
 const SUPPORTED_EXT = ['.txt', '.md', '.docx'];
@@ -293,6 +294,25 @@ function createApp(dbPath = ':memory:', opts = {}) {
     const ts = nextUpdatedAt();
     const r = db.prepare('INSERT INTO documents (owner_id, title, created_at, updated_at) VALUES (?, ?, ?, ?)').run(req.user.id, title, ts, ts);
     res.status(201).json({ id: Number(r.lastInsertRowid), title, updatedAt: ts });
+  });
+
+  app.get('/api/docs/:id/export', requireUser, (req, res) => {
+    const { doc } = getAccess(req.params.id, req.user);
+    const format = String(req.query.format || '').toLowerCase();
+    const safeHtml = clean(doc.content);
+    if (format === 'md' || format === 'markdown') {
+      const md = htmlToMarkdown(doc.title, safeHtml);
+      res.setHeader('Content-Type', 'text/markdown; charset=utf-8');
+      res.setHeader('Content-Disposition', `attachment; filename="${safeFilename(doc.title, 'md')}"`);
+      return res.send(md);
+    }
+    if (format === 'html') {
+      const html = htmlToStandaloneDocument(doc.title, safeHtml);
+      res.setHeader('Content-Type', 'text/html; charset=utf-8');
+      res.setHeader('Content-Disposition', `attachment; filename="${safeFilename(doc.title, 'html')}"`);
+      return res.send(html);
+    }
+    throw new HttpError(400, 'Unsupported export format. Use "md" or "html".');
   });
 
   app.get('/api/docs/:id', requireUser, (req, res) => {

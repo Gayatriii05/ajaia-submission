@@ -1091,9 +1091,86 @@
     toast,
     setSaveState,
     openDoc,
+    flushSave,
     currentEditorHtml,
     reloadCurrent: () => current && openDoc(current.id),
   };
+
+  // ---------- export dropdown ----------
+  (function initExportMenu() {
+    const slot = $('export-slot');
+    if (!slot) return;
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.id = 'export-btn';
+    btn.className = 'btn sm';
+    btn.setAttribute('aria-haspopup', 'menu');
+    btn.setAttribute('aria-expanded', 'false');
+    btn.innerHTML = '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg><span class="hide-sm">Export</span>';
+
+    const menu = document.createElement('div');
+    menu.className = 'dropdown-menu hidden';
+    menu.setAttribute('role', 'menu');
+
+    const closeMenu = () => {
+      menu.classList.add('hidden');
+      btn.setAttribute('aria-expanded', 'false');
+    };
+
+    const doExport = async (format) => {
+      closeMenu();
+      const doc = current;
+      if (!doc) return;
+      await flushSave();
+      try {
+        const res = await fetch(`/api/docs/${doc.id}/export?format=${format}`, { credentials: 'same-origin' });
+        if (!res.ok) {
+          const data = await res.json().catch(() => ({}));
+          throw new Error(data.error || `Export failed (${res.status})`);
+        }
+        const blob = await res.blob();
+        const cd = res.headers.get('content-disposition') || '';
+        const fnMatch = cd.match(/filename="([^"]+)"/);
+        const filename = fnMatch ? fnMatch[1] : `document.${format}`;
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = filename;
+        document.body.append(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+        toast(`Exported ${filename}`);
+      } catch (err) {
+        toast(err.message, true);
+      }
+    };
+
+    [
+      { label: 'Export Markdown (.md)', format: 'md' },
+      { label: 'Export HTML (.html)', format: 'html' },
+    ].forEach((opt) => {
+      const item = document.createElement('button');
+      item.type = 'button';
+      item.setAttribute('role', 'menuitem');
+      item.textContent = opt.label;
+      item.addEventListener('click', () => doExport(opt.format));
+      menu.append(item);
+    });
+
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const open = menu.classList.toggle('hidden');
+      btn.setAttribute('aria-expanded', String(!open));
+    });
+    document.addEventListener('click', (e) => {
+      if (!slot.contains(e.target)) closeMenu();
+    });
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') closeMenu();
+    });
+    slot.append(btn, menu);
+  })();
 
   route();
 })();

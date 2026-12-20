@@ -218,3 +218,40 @@ test('security: headers, CSRF, sanitizer classes/links, session expiry, cookie e
     prodServer.close();
   }
 });
+
+test('export: Markdown and standalone HTML, invalid format 400, role enforcement', async () => {
+  const alice = await login('alice@ajaia.test');
+  const bob = await login('bob@ajaia.test');
+  const carol = await login('carol@ajaia.test');
+  const { id } = await (await alice('/api/docs', { method: 'POST', json: { title: 'Export <Demo>!' } })).json();
+  const html = '<h2>Section</h2><p><strong>Bold</strong>, <em>italic</em>, <s>old</s>, and <a href="https://example.com">link</a>.</p><ul><li>One</li><li>Two</li></ul><ol><li>First</li></ol><blockquote>Quote line</blockquote><pre><code>const x = 1 &lt; 2;</code></pre>';
+  await alice(`/api/docs/${id}`, { method: 'PATCH', json: { content: html } });
+
+  // Unauthenticated & unauthorized
+  assert.equal((await fetch(`${base}/api/docs/${id}/export?format=md`)).status, 401);
+  assert.equal((await carol(`/api/docs/${id}/export?format=md`)).status, 404);
+  assert.equal((await alice(`/api/docs/${id}/export?format=pdf`)).status, 400);
+
+  // Share to Bob as viewer -> viewer CAN export
+  await alice(`/api/docs/${id}/share`, { method: 'POST', json: { email: 'bob@ajaia.test', role: 'viewer' } });
+  const mdRes = await bob(`/api/docs/${id}/export?format=md`);
+  assert.equal(mdRes.status, 200);
+  assert.match(mdRes.headers.get('content-disposition'), /attachment; filename="export-demo\.md"/);
+  const md = await mdRes.text();
+  assert.match(md, /^# Export <Demo>!/m);
+  assert.match(md, /## Section/);
+  assert.match(md, /\*\*Bold\*\*, \*italic\*, ~~old~~, and \[link\]\(https:\/\/example\.com\)\./);
+  assert.match(md, /- One\n- Two/);
+  assert.match(md, /1\. First/);
+  assert.match(md, /> Quote line/);
+  assert.match(md, /```\nconst x = 1 < 2;\n```/);
+
+  const htmlRes = await alice(`/api/docs/${id}/export?format=html`);
+  assert.equal(htmlRes.status, 200);
+  assert.match(htmlRes.headers.get('content-disposition'), /attachment; filename="export-demo\.html"/);
+  const exportedHtml = await htmlRes.text();
+  assert.match(exportedHtml, /<!DOCTYPE html>/);
+  assert.match(exportedHtml, /<title>Export &lt;Demo&gt;!<\/title>/);
+  assert.match(exportedHtml, /<h2>Section<\/h2>/);
+  assert.match(exportedHtml, /rel="noopener noreferrer"/);
+});
