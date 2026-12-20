@@ -38,7 +38,8 @@ function openDb(path = ':memory:') {
     CREATE TABLE IF NOT EXISTS sessions (
       token TEXT PRIMARY KEY,
       user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+      created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+      expires_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '+7 days'))
     );
     CREATE TABLE IF NOT EXISTS documents (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -55,6 +56,13 @@ function openDb(path = ':memory:') {
       PRIMARY KEY (document_id, user_id)
     );
   `);
+
+  // Migrate older databases that predate sessions.expires_at.
+  const sessionCols = db.prepare('PRAGMA table_info(sessions)').all();
+  if (!sessionCols.some((c) => c.name === 'expires_at')) {
+    db.exec('ALTER TABLE sessions ADD COLUMN expires_at TEXT');
+    db.exec("UPDATE sessions SET expires_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '+7 days') WHERE expires_at IS NULL");
+  }
 
   const count = db.prepare('SELECT COUNT(*) AS n FROM users').get().n;
   if (count === 0) {

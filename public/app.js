@@ -21,7 +21,10 @@
   }
 
   async function api(path, opts = {}) {
-    const init = { method: opts.method || 'GET', headers: {}, credentials: 'same-origin' };
+    const method = opts.method || 'GET';
+    const headers = {};
+    if (method !== 'GET' && method !== 'HEAD') headers['X-Requested-With'] = 'AjaiaDocs';
+    const init = { method, headers, credentials: 'same-origin' };
     if (opts.json !== undefined) {
       init.headers['Content-Type'] = 'application/json';
       init.body = JSON.stringify(opts.json);

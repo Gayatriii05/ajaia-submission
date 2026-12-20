@@ -10,26 +10,36 @@ before(async () => {
 });
 after(() => server.close());
 
+const CSRF = { 'X-Requested-With': 'AjaiaDocs' };
+
 async function login(email) {
   const res = await fetch(`${base}/api/login`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: { 'Content-Type': 'application/json', ...CSRF },
     body: JSON.stringify({ email, password: 'password123' }),
   });
   assert.equal(res.status, 200);
   const cookie = res.headers.get('set-cookie').split(';')[0];
-  return (path, opts = {}) =>
-    fetch(base + path, {
+  return (path, opts = {}) => {
+    const method = opts.method || 'GET';
+    const mutating = method !== 'GET' && method !== 'HEAD';
+    return fetch(base + path, {
       ...opts,
-      headers: { ...(opts.json ? { 'Content-Type': 'application/json' } : {}), cookie },
+      headers: {
+        ...(mutating ? CSRF : {}),
+        ...(opts.json ? { 'Content-Type': 'application/json' } : {}),
+        ...(opts.headers || {}),
+        cookie,
+      },
       body: opts.json ? JSON.stringify(opts.json) : opts.body,
     });
+  };
 }
 
 test('requires login and rejects bad credentials', async () => {
   assert.equal((await fetch(`${base}/api/docs`)).status, 401);
   const bad = await fetch(`${base}/api/login`, {
-    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    method: 'POST', headers: { 'Content-Type': 'application/json', ...CSRF },
     body: JSON.stringify({ email: 'alice@ajaia.test', password: 'nope' }),
   });
   assert.equal(bad.status, 401);
@@ -117,4 +127,94 @@ test('file import: .txt and .md become documents; unsupported types rejected', a
 
   res = await alice('/api/import', { method: 'POST', body: upload('bad.docx', 'not a real docx') });
   assert.equal(res.status, 400);
+});
+
+test('security: headers, CSRF, sanitizer classes/links, session expiry, cookie edge cases, rate limit', async () => {
+  // Security headers
+  const root = await fetch(`${base}/`);
+  assert.match(root.headers.get('content-security-policy'), /default-src 'self'/);
+  assert.equal(root.headers.get('x-content-type-options'), 'nosniff');
+  assert.equal(root.headers.get('x-frame-options'), 'DENY');
+  assert.equal(root.headers.get('referrer-policy'), 'strict-origin-when-cross-origin');
+
+  // CSRF: missing header & bad Origin blocked
+  const noCsrf = await fetch(`${base}/api/login`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ email: 'alice@ajaia.test', password: 'password123' }),
+  });
+  assert.equal(noCsrf.status, 403);
+
+  const badOrigin = await fetch(`${base}/api/login`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...CSRF, Origin: 'https://evil.example' },
+    body: JSON.stringify({ email: 'alice@ajaia.test', password: 'password123' }),
+  });
+  assert.equal(badOrigin.status, 403);
+
+  // Sanitizer: strip unsafe classes/attrs, preserve ql-* classes, add rel=noopener noreferrer
+  const alice = await login('alice@ajaia.test');
+  const { id } = await (await alice('/api/docs', { method: 'POST', json: { title: 'Sec' } })).json();
+  const dirtyHtml = '<p class="hidden ql-align-center">hi</p><a href="https://example.com">link</a><a href="javascript:alert(1)">bad</a><img src=x onerror=alert(1)>';
+  await alice(`/api/docs/${id}`, { method: 'PATCH', json: { content: dirtyHtml } });
+  const doc = await (await alice(`/api/docs/${id}`)).json();
+  assert.match(doc.content, /class="ql-align-center"/);
+  assert.doesNotMatch(doc.content, /hidden/);
+  assert.match(doc.content, /rel="noopener noreferrer"/);
+  assert.doesNotMatch(doc.content, /javascript:/);
+  assert.doesNotMatch(doc.content, /onerror/);
+
+  // Cookie parser tolerates malformed percent-encoding and "=" in unrelated cookie
+  const tricky = await fetch(`${base}/api/me`, { headers: { cookie: 'bad=%E0%A4%A; foo=a=b=c' } });
+  assert.equal(tricky.status, 401);
+
+  // Invalid userId on unshare returns 400
+  const badDel = await alice(`/api/docs/${id}/share/notanumber`, { method: 'DELETE' });
+  assert.equal(badDel.status, 400);
+
+  // Overlong password rejected before scrypt
+  const longPw = await fetch(`${base}/api/login`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...CSRF },
+    body: JSON.stringify({ email: 'alice@ajaia.test', password: 'x'.repeat(200) }),
+  });
+  assert.equal(longPw.status, 400);
+
+  // Rate limit + expired session + Secure cookie in production on isolated app
+  const prodApp = createApp(':memory:', { env: 'production', maxLoginAttempts: 2 });
+  const prodServer = prodApp.listen(0);
+  await new Promise((r) => prodServer.once('listening', r));
+  const prodBase = `http://127.0.0.1:${prodServer.address().port}`;
+  try {
+    const okLogin = await fetch(`${prodBase}/api/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...CSRF },
+      body: JSON.stringify({ email: 'carol@ajaia.test', password: 'password123' }),
+    });
+    assert.equal(okLogin.status, 200);
+    assert.match(okLogin.headers.get('set-cookie'), /; Secure/);
+
+    // Force session expiry in DB
+    const token = okLogin.headers.get('set-cookie').split(';')[0].split('=')[1];
+    prodApp.db.prepare('UPDATE sessions SET expires_at = ? WHERE token = ?').run('2000-01-01T00:00:00.000Z', token);
+    const expiredRes = await fetch(`${prodBase}/api/me`, { headers: { cookie: `session=${token}` } });
+    assert.equal(expiredRes.status, 401);
+
+    // Rate limit triggers 429 on 3rd attempt
+    for (let i = 0; i < 2; i++) {
+      await fetch(`${prodBase}/api/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...CSRF },
+        body: JSON.stringify({ email: 'bob@ajaia.test', password: 'wrong' }),
+      });
+    }
+    const limited = await fetch(`${prodBase}/api/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...CSRF },
+      body: JSON.stringify({ email: 'bob@ajaia.test', password: 'password123' }),
+    });
+    assert.equal(limited.status, 429);
+  } finally {
+    prodServer.close();
+  }
 });

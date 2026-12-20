@@ -11,11 +11,29 @@ const MAX_UPLOAD_BYTES = 5 * 1024 * 1024;
 const SUPPORTED_EXT = ['.txt', '.md', '.docx'];
 const MAX_TITLE = 200;
 const MAX_CONTENT = 2 * 1024 * 1024;
+const MAX_PASSWORD = 128;
+const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+const LOGIN_WINDOW_MS = 15 * 60 * 1000;
+const LOGIN_MAX_ATTEMPTS = 10;
+const CSRF_HEADER = 'x-requested-with';
+const CSRF_VALUE = 'AjaiaDocs';
+const STATE_CHANGING = new Set(['POST', 'PATCH', 'PUT', 'DELETE']);
+
+const QL_CLASS_RE = /^ql-(indent-[1-9]|align-(center|right|justify)|direction-rtl|syntax|code-block|code-block-container)$/;
 
 const SANITIZE = {
   allowedTags: ['h1', 'h2', 'h3', 'p', 'br', 'strong', 'em', 'u', 's', 'ul', 'ol', 'li', 'blockquote', 'a', 'pre', 'code', 'span'],
-  allowedAttributes: { a: ['href'], '*': ['class'] },
+  allowedAttributes: {
+    a: ['href', 'rel', 'target'],
+    li: ['data-list'],
+  },
+  allowedClasses: {
+    '*': [QL_CLASS_RE],
+  },
   allowedSchemes: ['http', 'https', 'mailto'],
+  transformTags: {
+    a: sanitizeHtml.simpleTransform('a', { rel: 'noopener noreferrer', target: '_blank' }, true),
+  },
 };
 const wrap = (fn) => (req, res, next) => Promise.resolve(fn(req, res, next)).catch(next);
 const clean = (html) => sanitizeHtml(html, SANITIZE);
@@ -79,39 +97,116 @@ async function fileToHtml(file) {
   return html;
 }
 
-function createApp(dbPath = ':memory:') {
+function createApp(dbPath = ':memory:', opts = {}) {
   const db = openDb(dbPath);
   const app = express();
+  const isProd = (opts.env || process.env.NODE_ENV) === 'production';
+  const maxLoginAttempts = opts.maxLoginAttempts || LOGIN_MAX_ATTEMPTS;
+  const loginAttempts = new Map(); // key: `${ip}|${email}` -> { count, resetAt }
+
+  if (isProd) app.set('trust proxy', 1);
+
   const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: MAX_UPLOAD_BYTES } });
   app.use(express.json({ limit: '3mb' }));
+
+  // ---- security headers ----
+  app.use((_req, res, next) => {
+    res.setHeader(
+      'Content-Security-Policy',
+      "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; font-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
+    );
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('X-Frame-Options', 'DENY');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    next();
+  });
+
+  // ---- CSRF protection for state-changing API routes ----
+  // Requires a custom header (blocks cross-site form submits) and checks Origin when sent.
+  app.use('/api', (req, _res, next) => {
+    if (!STATE_CHANGING.has(req.method)) return next();
+    if (req.get(CSRF_HEADER) !== CSRF_VALUE) {
+      return next(new HttpError(403, 'Missing or invalid security header. Please refresh and try again.'));
+    }
+    const origin = req.get('origin');
+    if (origin) {
+      try {
+        if (new URL(origin).host !== req.get('host')) {
+          return next(new HttpError(403, 'Cross-origin request blocked.'));
+        }
+      } catch {
+        return next(new HttpError(403, 'Invalid Origin header.'));
+      }
+    }
+    next();
+  });
 
   // ---- auth ----
   app.use((req, _res, next) => {
     const token = parseCookies(req.headers.cookie).session;
     if (token) {
+      const nowIso = new Date().toISOString();
       req.user = db
-        .prepare('SELECT u.id, u.email, u.name FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token = ?')
-        .get(token);
+        .prepare(
+          'SELECT u.id, u.email, u.name FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token = ? AND s.expires_at > ?'
+        )
+        .get(token, nowIso);
+      if (!req.user) {
+        db.prepare('DELETE FROM sessions WHERE token = ? AND expires_at <= ?').run(token, nowIso);
+      }
     }
     next();
   });
   const requireUser = (req, _res, next) => (req.user ? next() : next(new HttpError(401, 'Please sign in.')));
 
+  const cookieFlags = (maxAge) =>
+    `HttpOnly; Path=/; SameSite=Lax; Max-Age=${maxAge}${isProd ? '; Secure' : ''}`;
+
+  function checkLoginRateLimit(key) {
+    const now = Date.now();
+    if (loginAttempts.size > 5000) {
+      for (const [k, v] of loginAttempts) if (v.resetAt <= now) loginAttempts.delete(k);
+    }
+    const entry = loginAttempts.get(key);
+    if (!entry || entry.resetAt <= now) return;
+    if (entry.count >= maxLoginAttempts) {
+      throw new HttpError(429, 'Too many login attempts. Please wait a few minutes and try again.');
+    }
+  }
+  function recordLoginFailure(key) {
+    const now = Date.now();
+    const entry = loginAttempts.get(key);
+    if (!entry || entry.resetAt <= now) {
+      loginAttempts.set(key, { count: 1, resetAt: now + LOGIN_WINDOW_MS });
+    } else {
+      entry.count += 1;
+    }
+  }
+
   app.post('/api/login', (req, res) => {
     const { email, password } = req.body || {};
     if (typeof email !== 'string' || typeof password !== 'string') throw new HttpError(400, 'Email and password are required.');
-    const user = db.prepare('SELECT * FROM users WHERE email = ?').get(email.trim().toLowerCase());
-    if (!user || !verifyPassword(password, user.password_hash)) throw new HttpError(401, 'Wrong email or password.');
+    if (password.length > MAX_PASSWORD) throw new HttpError(400, `Password must be ${MAX_PASSWORD} characters or fewer.`);
+    const normalizedEmail = email.trim().toLowerCase();
+    const rateKey = `${req.ip || 'unknown'}|${normalizedEmail}`;
+    checkLoginRateLimit(rateKey);
+    const user = db.prepare('SELECT * FROM users WHERE email = ?').get(normalizedEmail);
+    if (!user || !verifyPassword(password, user.password_hash)) {
+      recordLoginFailure(rateKey);
+      throw new HttpError(401, 'Wrong email or password.');
+    }
+    loginAttempts.delete(rateKey);
     const token = crypto.randomBytes(24).toString('hex');
-    db.prepare('INSERT INTO sessions (token, user_id) VALUES (?, ?)').run(token, user.id);
-    res.setHeader('Set-Cookie', `session=${token}; HttpOnly; Path=/; SameSite=Lax; Max-Age=604800`);
+    const expiresAt = new Date(Date.now() + SESSION_TTL_MS).toISOString();
+    db.prepare('INSERT INTO sessions (token, user_id, expires_at) VALUES (?, ?, ?)').run(token, user.id, expiresAt);
+    res.setHeader('Set-Cookie', `session=${token}; ${cookieFlags(Math.floor(SESSION_TTL_MS / 1000))}`);
     res.json({ id: user.id, email: user.email, name: user.name });
   });
 
   app.post('/api/logout', (req, res) => {
     const token = parseCookies(req.headers.cookie).session;
     if (token) db.prepare('DELETE FROM sessions WHERE token = ?').run(token);
-    res.setHeader('Set-Cookie', 'session=; HttpOnly; Path=/; Max-Age=0');
+    res.setHeader('Set-Cookie', `session=; ${cookieFlags(0)}`);
     res.json({ ok: true });
   });
 
