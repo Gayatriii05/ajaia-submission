@@ -360,6 +360,20 @@
     </div>
   </dialog>
 
+  <!-- Conflict Dialog -->
+  <dialog id="conflict-dialog" class="modal modal-sm" aria-labelledby="conflict-title">
+    <div class="dialog-body">
+      <div class="dialog-head">
+        <h3 id="conflict-title">Document changed elsewhere</h3>
+      </div>
+      <p class="muted">Someone else saved a newer version of this document while you were editing. Would you like to reload their version or keep yours?</p>
+      <div class="dialog-foot">
+        <button type="button" id="conflict-reload" class="btn">Reload latest</button>
+        <button type="button" id="conflict-keep" class="btn primary">Keep mine</button>
+      </div>
+    </div>
+  </dialog>
+
   <!-- Command Palette Dialog -->
   <dialog id="cmd-dialog" class="modal cmd-modal" aria-label="Command palette">
     <div class="cmd-shell">

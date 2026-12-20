@@ -329,7 +329,7 @@ function createApp(dbPath = ':memory:', opts = {}) {
   app.patch('/api/docs/:id', requireUser, (req, res) => {
     const { doc, role } = getAccess(req.params.id, req.user);
     if (!canEdit(role)) throw new HttpError(403, 'You have view-only access to this document.');
-    const { title, content } = req.body || {};
+    const { title, content, updatedAt: expectedUpdatedAt } = req.body || {};
     let newTitle = doc.title;
     let newContent = doc.content;
     let changed = false;
@@ -341,6 +341,29 @@ function createApp(dbPath = ':memory:', opts = {}) {
       changed = true;
     }
     if (!changed) return res.json({ ok: true, title: doc.title, updatedAt: doc.updated_at });
+
+    const conflictResponse = (latest) =>
+      res.status(409).json({
+        error: 'Someone else edited this document.',
+        updatedAt: latest.updated_at,
+        title: latest.title,
+        content: latest.content,
+      });
+
+    if (expectedUpdatedAt !== undefined) {
+      if (typeof expectedUpdatedAt !== 'string') throw new HttpError(400, 'updatedAt must be a string.');
+      if (expectedUpdatedAt !== doc.updated_at) return conflictResponse(doc);
+      const updatedAt = nextUpdatedAt(doc.updated_at);
+      const info = db
+        .prepare('UPDATE documents SET title = ?, content = ?, updated_at = ? WHERE id = ? AND updated_at = ?')
+        .run(newTitle, newContent, updatedAt, doc.id, expectedUpdatedAt);
+      if (info.changes === 0) {
+        const latest = db.prepare('SELECT title, content, updated_at FROM documents WHERE id = ?').get(doc.id);
+        return conflictResponse(latest);
+      }
+      return res.json({ ok: true, title: newTitle, updatedAt });
+    }
+
     const updatedAt = nextUpdatedAt(doc.updated_at);
     db.prepare('UPDATE documents SET title = ?, content = ?, updated_at = ? WHERE id = ?').run(newTitle, newContent, updatedAt, doc.id);
     res.json({ ok: true, title: newTitle, updatedAt });

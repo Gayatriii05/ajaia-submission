@@ -255,3 +255,42 @@ test('export: Markdown and standalone HTML, invalid format 400, role enforcement
   assert.match(exportedHtml, /<h2>Section<\/h2>/);
   assert.match(exportedHtml, /rel="noopener noreferrer"/);
 });
+
+test('conflict safety: stale updatedAt returns 409 with latest content; force save overwrites', async () => {
+  const alice = await login('alice@ajaia.test');
+  const bob = await login('bob@ajaia.test');
+  const { id } = await (await alice('/api/docs', { method: 'POST', json: { title: 'Shared Draft' } })).json();
+  await alice(`/api/docs/${id}/share`, { method: 'POST', json: { email: 'bob@ajaia.test', role: 'editor' } });
+
+  const initial = await (await alice(`/api/docs/${id}`)).json();
+  const bobView = await (await bob(`/api/docs/${id}`)).json();
+  assert.equal(initial.updatedAt, bobView.updatedAt);
+
+  // Alice saves with matching updatedAt -> 200 and strictly newer timestamp
+  const aliceSave = await alice(`/api/docs/${id}`, {
+    method: 'PATCH',
+    json: { content: '<p>Alice edit</p>', updatedAt: initial.updatedAt },
+  });
+  assert.equal(aliceSave.status, 200);
+  const { updatedAt: aliceTs } = await aliceSave.json();
+  assert.notEqual(aliceTs, initial.updatedAt);
+
+  // Bob saves with stale updatedAt -> 409 and Alice's content is preserved
+  const stale = await bob(`/api/docs/${id}`, {
+    method: 'PATCH',
+    json: { content: '<p>Bob stale edit</p>', updatedAt: bobView.updatedAt },
+  });
+  assert.equal(stale.status, 409);
+  const conflict = await stale.json();
+  assert.equal(conflict.updatedAt, aliceTs);
+  assert.match(conflict.content, /Alice edit/);
+  assert.match((await (await alice(`/api/docs/${id}`)).json()).content, /Alice edit/);
+
+  // Force save without updatedAt ("Keep mine") -> 200
+  const force = await bob(`/api/docs/${id}`, {
+    method: 'PATCH',
+    json: { content: '<p>Bob kept edit</p>' },
+  });
+  assert.equal(force.status, 200);
+  assert.match((await (await alice(`/api/docs/${id}`)).json()).content, /Bob kept edit/);
+});

@@ -103,8 +103,10 @@
     clearInterval(relTimeTimer);
     relTimeTimer = null;
     dirty = false;
+    conflictPaused = false;
     current = null;
     lastSavedAt = null;
+    if ($('conflict-dialog')?.open) $('conflict-dialog').close();
     document.title = 'Ajaia Docs';
   }
 
@@ -709,9 +711,37 @@
     return rawHtml.replace(/(<pre[\s\S]*?<\/pre>|<code[\s\S]*?<\/code>)|&nbsp;/g, (m, code) => code || ' ');
   }
 
-  function save() {
+  let conflictPaused = false;
+
+  function showConflictDialog(docRef) {
+    conflictPaused = true;
+    clearTimeout(saveTimer);
+    saveTimer = null;
+    setSaveState('error', 'Conflict');
+    if (current === docRef && !$('conflict-dialog').open) {
+      $('conflict-dialog').showModal();
+    }
+  }
+
+  $('conflict-reload').addEventListener('click', () => {
+    $('conflict-dialog').close();
+    conflictPaused = false;
+    dirty = false;
+    if (current) openDoc(current.id);
+  });
+
+  $('conflict-keep').addEventListener('click', async () => {
+    $('conflict-dialog').close();
+    conflictPaused = false;
+    if (!current) return;
+    dirty = true;
+    await save({ force: true, includeTitle: true });
+  });
+
+  function save(opts = {}) {
     if (inFlightSave) return inFlightSave;
     if (!current || !dirty || current.role === 'viewer') return Promise.resolve();
+    if (conflictPaused && !opts.force) return Promise.resolve();
     const docRef = current;
     saving = true;
     let failed = false;
@@ -719,12 +749,18 @@
     clearTimeout(saveTimer);
     saveTimer = null;
     const payload = { content: currentEditorHtml() };
+    if (opts.includeTitle && $('title').value.trim()) payload.title = $('title').value.trim();
+    if (!opts.force && docRef.updatedAt) payload.updatedAt = docRef.updatedAt;
     dirty = false;
     setSaveState('saving', 'Saving…');
     inFlightSave = api(`/api/docs/${docRef.id}`, { method: 'PATCH', json: payload })
       .then((res) => {
         if (current === docRef) {
           if (res?.updatedAt) current.updatedAt = res.updatedAt;
+          if (res?.title) {
+            current.title = res.title;
+            document.title = `${res.title} – Ajaia Docs`;
+          }
           lastSavedAt = Date.now();
           if (!dirty) setSaveState('saved', 'Saved ✓');
         }
@@ -732,6 +768,12 @@
       .catch((err) => {
         failed = true;
         if (current !== docRef) return;
+        if (err.status === 409) {
+          dirty = true;
+          retryable = false;
+          showConflictDialog(docRef);
+          return;
+        }
         if (err.status === 401) {
           retryable = false;
           return;
@@ -753,7 +795,7 @@
       .finally(() => {
         saving = false;
         inFlightSave = null;
-        if (current === docRef && dirty && retryable) {
+        if (current === docRef && dirty && retryable && !conflictPaused) {
           saveTimer = setTimeout(save, failed ? 4000 : 800);
         }
       });
@@ -805,6 +847,7 @@
     quill.history.clear();
     loadingContent = false;
     dirty = false;
+    conflictPaused = false;
     lastSavedAt = Date.now();
     const editable = d.role !== 'viewer';
     quill.enable(editable);
@@ -819,6 +862,7 @@
     setSaveState(editable ? 'saved' : 'saved', editable ? 'Saved ✓' : 'View only');
     document.title = `${d.title} – Ajaia Docs`;
     if ($('share-dialog').open) $('share-dialog').close();
+    if ($('conflict-dialog').open) $('conflict-dialog').close();
     updateStatsAndOutline();
     relTimeTimer = setInterval(refreshRelativeSaveLabel, 15000);
   }
@@ -830,7 +874,9 @@
     if (!title) { $('title').value = docRef.title; toast('Title cannot be empty.', true); return; }
     if (title === docRef.title) return;
     try {
-      const r = await api(`/api/docs/${docRef.id}`, { method: 'PATCH', json: { title } });
+      const payload = { title };
+      if (docRef.updatedAt) payload.updatedAt = docRef.updatedAt;
+      const r = await api(`/api/docs/${docRef.id}`, { method: 'PATCH', json: payload });
       if (current === docRef) {
         current.title = title;
         if (r?.updatedAt) current.updatedAt = r.updatedAt;
@@ -839,6 +885,11 @@
         if (!dirty) setSaveState('saved', 'Saved ✓');
       }
     } catch (err) {
+      if (err.status === 409 && current === docRef) {
+        dirty = true;
+        showConflictDialog(docRef);
+        return;
+      }
       toast(err.message, true);
       if (current === docRef) $('title').value = current.title;
     }
