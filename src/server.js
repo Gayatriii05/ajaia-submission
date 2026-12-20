@@ -1,0 +1,257 @@
+const express = require('express');
+const multer = require('multer');
+const mammoth = require('mammoth');
+const { marked } = require('marked');
+const sanitizeHtml = require('sanitize-html');
+const crypto = require('node:crypto');
+const path = require('node:path');
+const { openDb, verifyPassword } = require('./db');
+
+const MAX_UPLOAD_BYTES = 5 * 1024 * 1024;
+const SUPPORTED_EXT = ['.txt', '.md', '.docx'];
+const MAX_TITLE = 200;
+const MAX_CONTENT = 2 * 1024 * 1024;
+
+const SANITIZE = {
+  allowedTags: ['h1', 'h2', 'h3', 'p', 'br', 'strong', 'em', 'u', 's', 'ul', 'ol', 'li', 'blockquote', 'a', 'pre', 'code', 'span'],
+  allowedAttributes: { a: ['href'], '*': ['class'] },
+  allowedSchemes: ['http', 'https', 'mailto'],
+};
+const wrap = (fn) => (req, res, next) => Promise.resolve(fn(req, res, next)).catch(next);
+const clean = (html) => sanitizeHtml(html, SANITIZE);
+const escapeHtml = (s) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+
+class HttpError extends Error {
+  constructor(status, message) {
+    super(message);
+    this.status = status;
+  }
+}
+
+function parseCookies(header = '') {
+  return Object.fromEntries(
+    header.split(';').map((c) => c.trim().split('=')).filter((p) => p.length === 2).map(([k, v]) => [k, decodeURIComponent(v)])
+  );
+}
+
+async function fileToHtml(file) {
+  const ext = path.extname(file.originalname).toLowerCase();
+  if (!SUPPORTED_EXT.includes(ext)) {
+    throw new HttpError(400, `Unsupported file type "${ext || 'unknown'}". Supported: ${SUPPORTED_EXT.join(', ')}`);
+  }
+  let html;
+  if (ext === '.docx') {
+    try {
+      html = (await mammoth.convertToHtml({ buffer: file.buffer })).value;
+    } catch {
+      throw new HttpError(400, 'Could not read this .docx file. Is it a valid Word document?');
+    }
+  } else if (ext === '.md') {
+    html = marked.parse(file.buffer.toString('utf8'));
+  } else {
+    html = file.buffer
+      .toString('utf8')
+      .split(/\r?\n\r?\n/)
+      .filter((p) => p.trim())
+      .map((p) => `<p>${escapeHtml(p).replace(/\r?\n/g, '<br>')}</p>`)
+      .join('');
+  }
+  html = clean(html);
+  if (!html.trim()) throw new HttpError(400, 'The file appears to be empty.');
+  return html;
+}
+
+function createApp(dbPath = ':memory:') {
+  const db = openDb(dbPath);
+  const app = express();
+  const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: MAX_UPLOAD_BYTES } });
+  app.use(express.json({ limit: '3mb' }));
+
+  // ---- auth ----
+  app.use((req, _res, next) => {
+    const token = parseCookies(req.headers.cookie).session;
+    if (token) {
+      req.user = db
+        .prepare('SELECT u.id, u.email, u.name FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token = ?')
+        .get(token);
+    }
+    next();
+  });
+  const requireUser = (req, _res, next) => (req.user ? next() : next(new HttpError(401, 'Please sign in.')));
+
+  app.post('/api/login', (req, res) => {
+    const { email, password } = req.body || {};
+    if (typeof email !== 'string' || typeof password !== 'string') throw new HttpError(400, 'Email and password are required.');
+    const user = db.prepare('SELECT * FROM users WHERE email = ?').get(email.trim().toLowerCase());
+    if (!user || !verifyPassword(password, user.password_hash)) throw new HttpError(401, 'Wrong email or password.');
+    const token = crypto.randomBytes(24).toString('hex');
+    db.prepare('INSERT INTO sessions (token, user_id) VALUES (?, ?)').run(token, user.id);
+    res.setHeader('Set-Cookie', `session=${token}; HttpOnly; Path=/; SameSite=Lax; Max-Age=604800`);
+    res.json({ id: user.id, email: user.email, name: user.name });
+  });
+
+  app.post('/api/logout', (req, res) => {
+    const token = parseCookies(req.headers.cookie).session;
+    if (token) db.prepare('DELETE FROM sessions WHERE token = ?').run(token);
+    res.setHeader('Set-Cookie', 'session=; HttpOnly; Path=/; Max-Age=0');
+    res.json({ ok: true });
+  });
+
+  app.get('/api/me', requireUser, (req, res) => res.json(req.user));
+
+  // ---- access helper ----
+  // Returns { doc, role } where role is 'owner' | 'editor' | 'viewer'; throws 404 if no access.
+  function getAccess(docId, user) {
+    const id = Number(docId);
+    if (!Number.isInteger(id)) throw new HttpError(404, 'Document not found.');
+    const doc = db.prepare('SELECT d.*, u.name AS owner_name FROM documents d JOIN users u ON u.id = d.owner_id WHERE d.id = ?').get(id);
+    if (!doc) throw new HttpError(404, 'Document not found.');
+    if (doc.owner_id === user.id) return { doc, role: 'owner' };
+    const share = db.prepare('SELECT role FROM shares WHERE document_id = ? AND user_id = ?').get(id, user.id);
+    if (!share) throw new HttpError(404, 'Document not found.'); // 404 rather than 403: don't leak existence
+    return { doc, role: share.role };
+  }
+  const canEdit = (role) => role === 'owner' || role === 'editor';
+
+  function validateTitle(title) {
+    if (typeof title !== 'string' || !title.trim()) throw new HttpError(400, 'Title cannot be empty.');
+    if (title.length > MAX_TITLE) throw new HttpError(400, `Title must be ${MAX_TITLE} characters or fewer.`);
+    return title.trim();
+  }
+
+  const summary = (d, role) => ({
+    id: d.id, title: d.title, updatedAt: d.updated_at, ownerId: d.owner_id, ownerName: d.owner_name, role,
+  });
+
+  // ---- documents ----
+  app.get('/api/docs', requireUser, (req, res) => {
+    const owned = db
+      .prepare('SELECT d.*, u.name AS owner_name FROM documents d JOIN users u ON u.id = d.owner_id WHERE d.owner_id = ? ORDER BY d.updated_at DESC, d.id DESC')
+      .all(req.user.id);
+    const shared = db
+      .prepare(
+        `SELECT d.*, u.name AS owner_name, s.role AS share_role FROM shares s
+         JOIN documents d ON d.id = s.document_id JOIN users u ON u.id = d.owner_id
+         WHERE s.user_id = ? ORDER BY d.updated_at DESC, d.id DESC`
+      )
+      .all(req.user.id);
+    res.json({
+      owned: owned.map((d) => summary(d, 'owner')),
+      shared: shared.map((d) => summary(d, d.share_role)),
+    });
+  });
+
+  app.post('/api/docs', requireUser, (req, res) => {
+    const title = req.body?.title === undefined ? 'Untitled document' : validateTitle(req.body.title);
+    const r = db.prepare('INSERT INTO documents (owner_id, title) VALUES (?, ?)').run(req.user.id, title);
+    res.status(201).json({ id: Number(r.lastInsertRowid), title });
+  });
+
+  app.get('/api/docs/:id', requireUser, (req, res) => {
+    const { doc, role } = getAccess(req.params.id, req.user);
+    const shares =
+      role === 'owner'
+        ? db
+            .prepare('SELECT u.id, u.email, u.name, s.role FROM shares s JOIN users u ON u.id = s.user_id WHERE s.document_id = ? ORDER BY u.name')
+            .all(doc.id)
+        : undefined;
+    res.json({ ...summary(doc, role), content: doc.content, shares });
+  });
+
+  app.patch('/api/docs/:id', requireUser, (req, res) => {
+    const { doc, role } = getAccess(req.params.id, req.user);
+    if (!canEdit(role)) throw new HttpError(403, 'You have view-only access to this document.');
+    const { title, content } = req.body || {};
+    let newTitle = doc.title;
+    let newContent = doc.content;
+    if (title !== undefined) newTitle = validateTitle(title);
+    if (content !== undefined) {
+      if (typeof content !== 'string') throw new HttpError(400, 'Content must be a string.');
+      if (content.length > MAX_CONTENT) throw new HttpError(413, 'Document is too large to save.');
+      newContent = clean(content);
+    }
+    db.prepare("UPDATE documents SET title = ?, content = ?, updated_at = datetime('now') WHERE id = ?").run(newTitle, newContent, doc.id);
+    res.json({ ok: true, title: newTitle, updatedAt: db.prepare('SELECT updated_at FROM documents WHERE id = ?').get(doc.id).updated_at });
+  });
+
+  app.delete('/api/docs/:id', requireUser, (req, res) => {
+    const { doc, role } = getAccess(req.params.id, req.user);
+    if (role !== 'owner') throw new HttpError(403, 'Only the owner can delete a document.');
+    db.prepare('DELETE FROM documents WHERE id = ?').run(doc.id);
+    res.json({ ok: true });
+  });
+
+  // ---- sharing ----
+  app.get('/api/users', requireUser, (req, res) => {
+    res.json(db.prepare('SELECT id, email, name FROM users WHERE id != ? ORDER BY name').all(req.user.id));
+  });
+
+  app.post('/api/docs/:id/share', requireUser, (req, res) => {
+    const { doc, role } = getAccess(req.params.id, req.user);
+    if (role !== 'owner') throw new HttpError(403, 'Only the owner can share this document.');
+    const { email, role: newRole = 'editor' } = req.body || {};
+    if (typeof email !== 'string' || !email.trim()) throw new HttpError(400, 'Enter an email address.');
+    if (!['viewer', 'editor'].includes(newRole)) throw new HttpError(400, 'Role must be viewer or editor.');
+    const target = db.prepare('SELECT id, email, name FROM users WHERE email = ?').get(email.trim().toLowerCase());
+    if (!target) throw new HttpError(404, 'No user with that email. Try alice@, bob@ or carol@ajaia.test.');
+    if (target.id === req.user.id) throw new HttpError(400, 'You already own this document.');
+    db.prepare(
+      'INSERT INTO shares (document_id, user_id, role) VALUES (?, ?, ?) ON CONFLICT(document_id, user_id) DO UPDATE SET role = excluded.role'
+    ).run(doc.id, target.id, newRole);
+    res.json({ ...target, role: newRole });
+  });
+
+  app.delete('/api/docs/:id/share/:userId', requireUser, (req, res) => {
+    const { doc, role } = getAccess(req.params.id, req.user);
+    if (role !== 'owner') throw new HttpError(403, 'Only the owner can change sharing.');
+    db.prepare('DELETE FROM shares WHERE document_id = ? AND user_id = ?').run(doc.id, Number(req.params.userId));
+    res.json({ ok: true });
+  });
+
+  // ---- file import ----
+  app.post('/api/import', requireUser, upload.single('file'), wrap(async (req, res) => {
+    if (!req.file) throw new HttpError(400, 'Choose a file to upload.');
+    const html = await fileToHtml(req.file);
+    const title = path.basename(req.file.originalname, path.extname(req.file.originalname)).slice(0, MAX_TITLE) || 'Imported document';
+    const r = db.prepare('INSERT INTO documents (owner_id, title, content) VALUES (?, ?, ?)').run(req.user.id, title, html);
+    res.status(201).json({ id: Number(r.lastInsertRowid), title });
+  }));
+
+  app.post('/api/docs/:id/import', requireUser, upload.single('file'), wrap(async (req, res) => {
+    const { doc, role } = getAccess(req.params.id, req.user);
+    if (!canEdit(role)) throw new HttpError(403, 'You have view-only access to this document.');
+    if (!req.file) throw new HttpError(400, 'Choose a file to upload.');
+    const html = await fileToHtml(req.file);
+    const merged = doc.content + html;
+    db.prepare("UPDATE documents SET content = ?, updated_at = datetime('now') WHERE id = ?").run(merged, doc.id);
+    res.json({ ok: true, content: merged });
+  }));
+
+  // ---- static + errors ----
+  app.use(express.static(path.join(__dirname, '..', 'public')));
+
+  app.use('/api', (_req, _res, next) => next(new HttpError(404, 'Not found.')));
+  // eslint-disable-next-line no-unused-vars
+  app.use((err, _req, res, _next) => {
+    if (err instanceof multer.MulterError) {
+      const msg = err.code === 'LIMIT_FILE_SIZE' ? `File is too large (max ${MAX_UPLOAD_BYTES / 1024 / 1024} MB).` : err.message;
+      return res.status(400).json({ error: msg });
+    }
+    if (err.type === 'entity.too.large') return res.status(413).json({ error: 'Request is too large.' });
+    if (err instanceof SyntaxError && err.status === 400) return res.status(400).json({ error: 'Invalid JSON body.' });
+    if (err instanceof HttpError) return res.status(err.status).json({ error: err.message });
+    console.error(err);
+    res.status(500).json({ error: 'Something went wrong on our side.' });
+  });
+
+  app.db = db;
+  return app;
+}
+
+module.exports = { createApp };
+
+if (require.main === module) {
+  const dbPath = process.env.DB_PATH || path.join(__dirname, '..', 'data.sqlite');
+  const port = process.env.PORT || 3000;
+  createApp(dbPath).listen(port, () => console.log(`Ajaia Docs running on http://localhost:${port}`));
+}

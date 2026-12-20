@@ -1,0 +1,97 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Ajaia Docs</title>
+  <link rel="stylesheet" href="/vendor/quill.snow.css">
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <div id="toast" role="status" aria-live="polite"></div>
+
+  <!-- Login -->
+  <main id="view-login" class="center hidden">
+    <form id="login-form" class="card">
+      <h1>Ajaia Docs</h1>
+      <p class="muted">Sign in with a demo account.</p>
+      <label>Email <input id="login-email" type="email" value="alice@ajaia.test" required></label>
+      <label>Password <input id="login-password" type="password" value="password123" required></label>
+      <button class="primary" type="submit">Sign in</button>
+      <p class="muted small">Demo users: alice@ajaia.test, bob@ajaia.test, carol@ajaia.test<br>Password for all: <code>password123</code></p>
+      <p id="login-error" class="error"></p>
+    </form>
+  </main>
+
+  <!-- Dashboard -->
+  <div id="view-list" class="hidden">
+    <header class="topbar">
+      <strong class="brand">Ajaia Docs</strong>
+      <span class="spacer"></span>
+      <span id="who" class="muted"></span>
+      <button id="logout">Sign out</button>
+    </header>
+    <main class="container">
+      <div class="actions">
+        <button id="new-doc" class="primary">+ New document</button>
+        <label class="button" for="import-file">Import file</label>
+        <input id="import-file" type="file" accept=".txt,.md,.docx" hidden>
+        <span class="muted small">Supported: .txt, .md, .docx (max 5 MB)</span>
+      </div>
+      <h2>My documents</h2>
+      <ul id="owned" class="doclist"></ul>
+      <h2>Shared with me</h2>
+      <ul id="shared" class="doclist"></ul>
+    </main>
+  </div>
+
+  <!-- Editor -->
+  <div id="view-editor" class="hidden">
+    <header class="topbar">
+      <a href="#/" class="back" aria-label="Back to documents">&larr;</a>
+      <input id="title" aria-label="Document title" maxlength="200">
+      <span id="role-badge" class="badge"></span>
+      <span id="save-status" class="muted small"></span>
+      <span class="spacer"></span>
+      <label id="append-btn" class="button" for="append-file">Import into doc</label>
+      <input id="append-file" type="file" accept=".txt,.md,.docx" hidden>
+      <button id="share-btn" class="primary">Share</button>
+    </header>
+    <div id="toolbar">
+      <span class="ql-formats">
+        <select class="ql-header"><option value="1">Heading 1</option><option value="2">Heading 2</option><option value="3">Heading 3</option><option selected>Normal</option></select>
+      </span>
+      <span class="ql-formats">
+        <button class="ql-bold" aria-label="Bold"></button>
+        <button class="ql-italic" aria-label="Italic"></button>
+        <button class="ql-underline" aria-label="Underline"></button>
+      </span>
+      <span class="ql-formats">
+        <button class="ql-list" value="ordered" aria-label="Numbered list"></button>
+        <button class="ql-list" value="bullet" aria-label="Bulleted list"></button>
+      </span>
+      <span class="ql-formats"><button class="ql-clean" aria-label="Clear formatting"></button></span>
+    </div>
+    <div class="page"><div id="editor"></div></div>
+  </div>
+
+  <!-- Share dialog -->
+  <dialog id="share-dialog">
+    <form method="dialog" class="dialog-body">
+      <h3>Share document</h3>
+      <div class="row">
+        <input id="share-email" type="email" placeholder="bob@ajaia.test" list="user-options">
+        <datalist id="user-options"></datalist>
+        <select id="share-role"><option value="editor">Can edit</option><option value="viewer">Can view</option></select>
+        <button id="share-add" type="button" class="primary">Add</button>
+      </div>
+      <p id="share-error" class="error"></p>
+      <ul id="share-list" class="sharelist"></ul>
+      <div class="row end"><button value="close">Done</button></div>
+    </form>
+  </dialog>
+
+  <script src="/vendor/quill.js"></script>
+  <script src="/app.js"></script>
+</body>
+</html>
