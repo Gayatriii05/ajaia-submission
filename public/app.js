@@ -70,7 +70,12 @@
       const ro = new ResizeObserver(sync);
       document.querySelectorAll('[data-topbar]').forEach((el) => ro.observe(el));
     }
-    window.addEventListener('resize', sync);
+    window.addEventListener('resize', () => {
+      sync();
+      if (window.innerWidth <= 980 && outlineOpen && document.querySelector('.editor-workspace')) {
+        setOutlineOpen(false);
+      }
+    });
   }
   observeTopbars();
 
@@ -289,8 +294,15 @@
     performLogin($('login-email').value, $('login-password').value);
   });
   document.querySelectorAll('[data-demo-email]').forEach((chip) => {
+    const email = chip.dataset.demoEmail;
+    const av = chip.querySelector('.avatar');
+    const nameMap = {
+      'alice@ajaia.test': 'Alice Johnson',
+      'bob@ajaia.test': 'Bob Martinez',
+      'carol@ajaia.test': 'Carol Singh',
+    };
+    if (av && nameMap[email]) av.dataset.color = avatarColor(nameMap[email]);
     chip.addEventListener('click', () => {
-      const email = chip.dataset.demoEmail;
       $('login-email').value = email;
       $('login-password').value = 'password123';
       performLogin(email, 'password123');

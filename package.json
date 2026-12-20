@@ -17,5 +17,8 @@
     "multer": "^2.5.0",
     "quill": "^2.0.3",
     "sanitize-html": "^2.13.0"
+  },
+  "devDependencies": {
+    "playwright": "^1.66.1"
   }
 }
