@@ -234,8 +234,37 @@ function createApp(dbPath = ':memory:', opts = {}) {
     return cleaned;
   }
 
-  const summary = (d, role) => ({
-    id: d.id, title: d.title, updatedAt: d.updated_at, ownerId: d.owner_id, ownerName: d.owner_name, role,
+  function extractSnippet(html = '') {
+    const text = html
+      .replace(/<\/(p|h[1-6]|li|blockquote|pre)>/gi, ' ')
+      .replace(/<br\s*\/?>/gi, ' ')
+      .replace(/<[^>]+>/g, '')
+      .replace(/&nbsp;/gi, ' ')
+      .replace(/&amp;/gi, '&')
+      .replace(/&lt;/gi, '<')
+      .replace(/&gt;/gi, '>')
+      .replace(/&quot;/gi, '"')
+      .replace(/&#39;/gi, "'")
+      .replace(/\s+/g, ' ')
+      .trim();
+    const wordCount = text ? text.split(' ').length : 0;
+    // Keep only complete top-level blocks so preview HTML never truncates mid-tag.
+    const blocks = clean(html).match(/<(h[1-3]|p|ul|ol|blockquote|pre)\b[^>]*>[\s\S]*?<\/\1>/gi) || [];
+    let previewHtml = '';
+    for (const block of blocks) {
+      if (previewHtml.length + block.length > 900 && previewHtml.length > 0) break;
+      previewHtml += block;
+      if (previewHtml.length >= 600) break;
+    }
+    return {
+      excerpt: text.length > 180 ? text.slice(0, 177) + '…' : text,
+      wordCount,
+      previewHtml,
+    };
+  }
+
+  const summary = (d, role, extra = {}) => ({
+    id: d.id, title: d.title, updatedAt: d.updated_at, ownerId: d.owner_id, ownerName: d.owner_name, role, ...extra,
   });
 
   // ---- documents ----
@@ -243,6 +272,9 @@ function createApp(dbPath = ':memory:', opts = {}) {
     const owned = db
       .prepare('SELECT d.*, u.name AS owner_name FROM documents d JOIN users u ON u.id = d.owner_id WHERE d.owner_id = ? ORDER BY d.updated_at DESC, d.id DESC')
       .all(req.user.id);
+    const shareStmt = db.prepare(
+      'SELECT u.id, u.name, s.role FROM shares s JOIN users u ON u.id = s.user_id WHERE s.document_id = ? ORDER BY u.name'
+    );
     const shared = db
       .prepare(
         `SELECT d.*, u.name AS owner_name, s.role AS share_role FROM shares s
@@ -251,8 +283,8 @@ function createApp(dbPath = ':memory:', opts = {}) {
       )
       .all(req.user.id);
     res.json({
-      owned: owned.map((d) => summary(d, 'owner')),
-      shared: shared.map((d) => summary(d, d.share_role)),
+      owned: owned.map((d) => summary(d, 'owner', { ...extractSnippet(d.content), sharedWith: shareStmt.all(d.id) })),
+      shared: shared.map((d) => summary(d, d.share_role, extractSnippet(d.content))),
     });
   });
 
