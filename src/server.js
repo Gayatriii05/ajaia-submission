@@ -29,9 +29,27 @@ class HttpError extends Error {
 }
 
 function parseCookies(header = '') {
-  return Object.fromEntries(
-    header.split(';').map((c) => c.trim().split('=')).filter((p) => p.length === 2).map(([k, v]) => [k, decodeURIComponent(v)])
-  );
+  const out = {};
+  for (const part of header.split(';')) {
+    const trimmed = part.trim();
+    const eq = trimmed.indexOf('=');
+    if (eq <= 0) continue;
+    const key = trimmed.slice(0, eq).trim();
+    const raw = trimmed.slice(eq + 1);
+    try {
+      out[key] = decodeURIComponent(raw);
+    } catch {
+      // Ignore malformed percent-encoding instead of failing the request.
+    }
+  }
+  return out;
+}
+
+// Guarantees strictly advancing ISO-8601 millisecond timestamps even for sub-ms edits.
+function nextUpdatedAt(prev) {
+  const nowMs = Date.now();
+  const prevMs = prev ? Date.parse(prev) : 0;
+  return new Date(Number.isFinite(prevMs) && prevMs >= nowMs ? prevMs + 1 : nowMs).toISOString();
 }
 
 async function fileToHtml(file) {
@@ -114,9 +132,11 @@ function createApp(dbPath = ':memory:') {
   const canEdit = (role) => role === 'owner' || role === 'editor';
 
   function validateTitle(title) {
-    if (typeof title !== 'string' || !title.trim()) throw new HttpError(400, 'Title cannot be empty.');
-    if (title.length > MAX_TITLE) throw new HttpError(400, `Title must be ${MAX_TITLE} characters or fewer.`);
-    return title.trim();
+    if (typeof title !== 'string') throw new HttpError(400, 'Title cannot be empty.');
+    const cleaned = title.replace(/[\u0000-\u001F\u007F]/g, '').trim();
+    if (!cleaned) throw new HttpError(400, 'Title cannot be empty.');
+    if (cleaned.length > MAX_TITLE) throw new HttpError(400, `Title must be ${MAX_TITLE} characters or fewer.`);
+    return cleaned;
   }
 
   const summary = (d, role) => ({
@@ -143,8 +163,9 @@ function createApp(dbPath = ':memory:') {
 
   app.post('/api/docs', requireUser, (req, res) => {
     const title = req.body?.title === undefined ? 'Untitled document' : validateTitle(req.body.title);
-    const r = db.prepare('INSERT INTO documents (owner_id, title) VALUES (?, ?)').run(req.user.id, title);
-    res.status(201).json({ id: Number(r.lastInsertRowid), title });
+    const ts = nextUpdatedAt();
+    const r = db.prepare('INSERT INTO documents (owner_id, title, created_at, updated_at) VALUES (?, ?, ?, ?)').run(req.user.id, title, ts, ts);
+    res.status(201).json({ id: Number(r.lastInsertRowid), title, updatedAt: ts });
   });
 
   app.get('/api/docs/:id', requireUser, (req, res) => {
@@ -164,14 +185,18 @@ function createApp(dbPath = ':memory:') {
     const { title, content } = req.body || {};
     let newTitle = doc.title;
     let newContent = doc.content;
-    if (title !== undefined) newTitle = validateTitle(title);
+    let changed = false;
+    if (title !== undefined) { newTitle = validateTitle(title); changed = true; }
     if (content !== undefined) {
       if (typeof content !== 'string') throw new HttpError(400, 'Content must be a string.');
       if (content.length > MAX_CONTENT) throw new HttpError(413, 'Document is too large to save.');
       newContent = clean(content);
+      changed = true;
     }
-    db.prepare("UPDATE documents SET title = ?, content = ?, updated_at = datetime('now') WHERE id = ?").run(newTitle, newContent, doc.id);
-    res.json({ ok: true, title: newTitle, updatedAt: db.prepare('SELECT updated_at FROM documents WHERE id = ?').get(doc.id).updated_at });
+    if (!changed) return res.json({ ok: true, title: doc.title, updatedAt: doc.updated_at });
+    const updatedAt = nextUpdatedAt(doc.updated_at);
+    db.prepare('UPDATE documents SET title = ?, content = ?, updated_at = ? WHERE id = ?').run(newTitle, newContent, updatedAt, doc.id);
+    res.json({ ok: true, title: newTitle, updatedAt });
   });
 
   app.delete('/api/docs/:id', requireUser, (req, res) => {
@@ -204,7 +229,9 @@ function createApp(dbPath = ':memory:') {
   app.delete('/api/docs/:id/share/:userId', requireUser, (req, res) => {
     const { doc, role } = getAccess(req.params.id, req.user);
     if (role !== 'owner') throw new HttpError(403, 'Only the owner can change sharing.');
-    db.prepare('DELETE FROM shares WHERE document_id = ? AND user_id = ?').run(doc.id, Number(req.params.userId));
+    const userId = Number(req.params.userId);
+    if (!Number.isInteger(userId) || userId <= 0) throw new HttpError(400, 'Invalid user ID.');
+    db.prepare('DELETE FROM shares WHERE document_id = ? AND user_id = ?').run(doc.id, userId);
     res.json({ ok: true });
   });
 
@@ -212,9 +239,11 @@ function createApp(dbPath = ':memory:') {
   app.post('/api/import', requireUser, upload.single('file'), wrap(async (req, res) => {
     if (!req.file) throw new HttpError(400, 'Choose a file to upload.');
     const html = await fileToHtml(req.file);
-    const title = path.basename(req.file.originalname, path.extname(req.file.originalname)).slice(0, MAX_TITLE) || 'Imported document';
-    const r = db.prepare('INSERT INTO documents (owner_id, title, content) VALUES (?, ?, ?)').run(req.user.id, title, html);
-    res.status(201).json({ id: Number(r.lastInsertRowid), title });
+    const safeName = req.file.originalname.replace(/^.*[\\/]/, '');
+    const title = path.basename(safeName, path.extname(safeName)).replace(/[\u0000-\u001F\u007F]/g, '').trim().slice(0, MAX_TITLE) || 'Imported document';
+    const ts = nextUpdatedAt();
+    const r = db.prepare('INSERT INTO documents (owner_id, title, content, created_at, updated_at) VALUES (?, ?, ?, ?, ?)').run(req.user.id, title, html, ts, ts);
+    res.status(201).json({ id: Number(r.lastInsertRowid), title, updatedAt: ts });
   }));
 
   app.post('/api/docs/:id/import', requireUser, upload.single('file'), wrap(async (req, res) => {
@@ -223,8 +252,9 @@ function createApp(dbPath = ':memory:') {
     if (!req.file) throw new HttpError(400, 'Choose a file to upload.');
     const html = await fileToHtml(req.file);
     const merged = doc.content + html;
-    db.prepare("UPDATE documents SET content = ?, updated_at = datetime('now') WHERE id = ?").run(merged, doc.id);
-    res.json({ ok: true, content: merged });
+    const updatedAt = nextUpdatedAt(doc.updated_at);
+    db.prepare('UPDATE documents SET content = ?, updated_at = ? WHERE id = ?').run(merged, updatedAt, doc.id);
+    res.json({ ok: true, content: merged, appendedHtml: html, updatedAt });
   }));
 
   // ---- static + errors ----
@@ -253,5 +283,15 @@ module.exports = { createApp };
 if (require.main === module) {
   const dbPath = process.env.DB_PATH || path.join(__dirname, '..', 'data.sqlite');
   const port = process.env.PORT || 3000;
-  createApp(dbPath).listen(port, () => console.log(`Ajaia Docs running on http://localhost:${port}`));
+  const app = createApp(dbPath);
+  const server = app.listen(port, () => console.log(`Ajaia Docs running on http://localhost:${port}`));
+  const shutdown = () => {
+    server.close(() => {
+      try { app.db.close(); } catch { /* ignore */ }
+      process.exit(0);
+    });
+    setTimeout(() => process.exit(1), 5000).unref();
+  };
+  process.on('SIGTERM', shutdown);
+  process.on('SIGINT', shutdown);
 }

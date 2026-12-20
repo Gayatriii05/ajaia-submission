@@ -7,9 +7,15 @@ function hashPassword(password, salt = crypto.randomBytes(16).toString('hex')) {
 }
 
 function verifyPassword(password, stored) {
-  const [salt, hash] = stored.split(':');
+  if (typeof password !== 'string' || typeof stored !== 'string') return false;
+  const parts = stored.split(':');
+  if (parts.length !== 2) return false;
+  const [salt, hash] = parts;
+  if (!salt || !/^[0-9a-f]+$/i.test(hash) || hash.length !== 64) return false;
+  const expected = Buffer.from(hash, 'hex');
   const candidate = crypto.scryptSync(password, salt, 32);
-  return crypto.timingSafeEqual(candidate, Buffer.from(hash, 'hex'));
+  if (candidate.length !== expected.length) return false;
+  return crypto.timingSafeEqual(candidate, expected);
 }
 
 const SEED_USERS = [
@@ -39,8 +45,8 @@ function openDb(path = ':memory:') {
       owner_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
       title TEXT NOT NULL DEFAULT 'Untitled document',
       content TEXT NOT NULL DEFAULT '',
-      created_at TEXT NOT NULL DEFAULT (datetime('now')),
-      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+      created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+      updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
     );
     CREATE TABLE IF NOT EXISTS shares (
       document_id INTEGER NOT NULL REFERENCES documents(id) ON DELETE CASCADE,

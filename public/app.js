@@ -3,13 +3,23 @@
   const views = ['login', 'list', 'editor'];
   let me = null;
   let quill = null;
-  let current = null; // { id, role, title }
+  let current = null; // { id, role, title, shares, updatedAt }
   let saveTimer = null;
   let dirty = false;
   let saving = false;
+  let inFlightSave = null;
   let loadingContent = false;
+  let navSeq = 0;
 
   // ---------- helpers ----------
+  function clearEditorState() {
+    clearTimeout(saveTimer);
+    saveTimer = null;
+    dirty = false;
+    current = null;
+    document.title = 'Ajaia Docs';
+  }
+
   async function api(path, opts = {}) {
     const init = { method: opts.method || 'GET', headers: {}, credentials: 'same-origin' };
     if (opts.json !== undefined) {
@@ -26,9 +36,14 @@
     const data = await res.json().catch(() => ({}));
     if (res.status === 401 && path !== '/api/login') {
       me = null;
-      location.hash = '#/login';
+      clearEditorState();
+      if (location.hash !== '#/login') location.hash = '#/login';
     }
-    if (!res.ok) throw new Error(data.error || `Request failed (${res.status})`);
+    if (!res.ok) {
+      const err = new Error(data.error || `Request failed (${res.status})`);
+      err.status = res.status;
+      throw err;
+    }
     return data;
   }
 
@@ -45,7 +60,12 @@
     views.forEach((v) => $('view-' + v).classList.toggle('hidden', v !== name));
   }
 
-  const fmtDate = (s) => new Date(s.replace(' ', 'T') + 'Z').toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' });
+  const fmtDate = (s) => {
+    if (!s) return '';
+    const iso = s.includes('T') ? (s.endsWith('Z') ? s : s + 'Z') : s.replace(' ', 'T') + 'Z';
+    const d = new Date(iso);
+    return Number.isNaN(d.getTime()) ? s : d.toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' });
+  };
 
   // ---------- routing ----------
   async function route() {
@@ -72,13 +92,17 @@
     $('login-error').textContent = '';
     try {
       me = await api('/api/login', { method: 'POST', json: { email: $('login-email').value, password: $('login-password').value } });
-      location.hash = '#/';
-      route();
+      if (location.hash === '#/' || !location.hash) {
+        route();
+      } else {
+        location.hash = '#/';
+      }
     } catch (err) {
       $('login-error').textContent = err.message;
     }
   });
   $('logout').addEventListener('click', async () => {
+    clearEditorState();
     await api('/api/logout', { method: 'POST' }).catch(() => {});
     me = null;
     location.hash = '#/login';
@@ -158,7 +182,7 @@
     quill = new Quill('#editor', {
       theme: 'snow',
       modules: { toolbar: '#toolbar' },
-      formats: ['header', 'bold', 'italic', 'underline', 'list'],
+      formats: ['header', 'bold', 'italic', 'underline', 'strike', 'list', 'link', 'blockquote', 'code', 'code-block'],
       placeholder: 'Start typing…',
     });
     quill.on('text-change', (_d, _o, source) => {
@@ -176,46 +200,87 @@
     saveTimer = setTimeout(save, 800);
   }
 
-  async function save() {
-    if (!current || !dirty || saving || current.role === 'viewer') return;
+  function save() {
+    if (inFlightSave) return inFlightSave;
+    if (!current || !dirty || current.role === 'viewer') return Promise.resolve();
+    const docRef = current;
     saving = true;
     let failed = false;
+    let retryable = true;
     clearTimeout(saveTimer);
-    const payload = { content: quill.getSemanticHTML().replace(/&nbsp;/g, ' ') };
+    saveTimer = null;
+    const rawHtml = quill.getSemanticHTML();
+    // Preserve &nbsp; inside code blocks while normalizing regular spacing.
+    const payload = {
+      content: rawHtml.replace(/(<pre[\s\S]*?<\/pre>|<code[\s\S]*?<\/code>)|&nbsp;/g, (m, code) => code || ' '),
+    };
     dirty = false;
     setStatus('Saving…');
-    try {
-      await api(`/api/docs/${current.id}`, { method: 'PATCH', json: payload });
-      setStatus(dirty ? 'Unsaved changes…' : 'All changes saved');
-    } catch (err) {
-      dirty = true;
-      failed = true;
-      setStatus('Not saved. Retrying…');
-      toast(err.message, true);
-    } finally {
-      saving = false;
-      if (dirty) saveTimer = setTimeout(save, failed ? 4000 : 800);
-    }
+    inFlightSave = api(`/api/docs/${docRef.id}`, { method: 'PATCH', json: payload })
+      .then((res) => {
+        if (current === docRef && res?.updatedAt) current.updatedAt = res.updatedAt;
+        if (current === docRef) setStatus(dirty ? 'Unsaved changes…' : 'All changes saved');
+      })
+      .catch((err) => {
+        failed = true;
+        if (current !== docRef) return;
+        if (err.status === 401) {
+          retryable = false;
+          return;
+        }
+        if (err.status === 403 || err.status === 404) {
+          retryable = false;
+          dirty = false;
+          const msg = err.status === 403
+            ? 'Access revoked — changes cannot be saved.'
+            : 'Document no longer exists — changes cannot be saved.';
+          setStatus(err.status === 403 ? 'Access denied' : 'Document removed');
+          toast(msg, true);
+          return;
+        }
+        dirty = true;
+        setStatus('Not saved. Retrying…');
+        toast(err.message, true);
+      })
+      .finally(() => {
+        saving = false;
+        inFlightSave = null;
+        if (current === docRef && dirty && retryable) {
+          saveTimer = setTimeout(save, failed ? 4000 : 800);
+        }
+      });
+    return inFlightSave;
   }
 
   async function flushSave() {
-    if (current && dirty) { clearTimeout(saveTimer); await save(); }
+    clearTimeout(saveTimer);
+    saveTimer = null;
+    if (inFlightSave) await inFlightSave;
+    if (current && dirty && current.role !== 'viewer') {
+      await save();
+    }
     if (location.hash.indexOf('#/doc/') !== 0) current = null;
   }
   window.addEventListener('beforeunload', (e) => { if (dirty) { e.preventDefault(); e.returnValue = ''; } });
 
   async function openDoc(id) {
     ensureQuill();
+    clearTimeout(saveTimer);
+    saveTimer = null;
+    const seq = ++navSeq;
     let d;
     try { d = await api(`/api/docs/${id}`); } catch (err) {
+      if (seq !== navSeq) return;
       toast(err.message, true);
-      location.hash = '#/';
+      if (me) location.hash = '#/';
       return;
     }
-    current = { id: d.id, role: d.role, title: d.title, shares: d.shares };
+    if (seq !== navSeq) return;
+    current = { id: d.id, role: d.role, title: d.title, shares: d.shares, updatedAt: d.updatedAt };
     show('editor');
     loadingContent = true;
     quill.setContents(quill.clipboard.convert({ html: d.content || '' }), 'silent');
+    quill.history.clear();
     loadingContent = false;
     dirty = false;
     const editable = d.role !== 'viewer';
@@ -229,29 +294,44 @@
     badge.className = 'badge' + (d.role === 'owner' ? '' : ' shared');
     setStatus(editable ? 'All changes saved' : 'View only');
     document.title = `${d.title} – Ajaia Docs`;
+    if ($('share-dialog').open) $('share-dialog').close();
   }
 
   async function renameDoc() {
+    if (!current) return;
+    const docRef = current;
     const title = $('title').value.trim();
-    if (!title) { $('title').value = current.title; toast('Title cannot be empty.', true); return; }
-    if (title === current.title) return;
+    if (!title) { $('title').value = docRef.title; toast('Title cannot be empty.', true); return; }
+    if (title === docRef.title) return;
     try {
-      await api(`/api/docs/${current.id}`, { method: 'PATCH', json: { title } });
-      current.title = title;
-      document.title = `${title} – Ajaia Docs`;
-      setStatus('All changes saved');
-    } catch (err) { toast(err.message, true); $('title').value = current.title; }
+      const r = await api(`/api/docs/${docRef.id}`, { method: 'PATCH', json: { title } });
+      if (current === docRef) {
+        current.title = title;
+        if (r?.updatedAt) current.updatedAt = r.updatedAt;
+        document.title = `${title} – Ajaia Docs`;
+        setStatus(dirty ? 'Unsaved changes…' : 'All changes saved');
+      }
+    } catch (err) {
+      toast(err.message, true);
+      if (current === docRef) $('title').value = current.title;
+    }
   }
   $('title').addEventListener('change', renameDoc);
   $('title').addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); e.target.blur(); } });
 
   $('append-file').addEventListener('change', async (e) => {
+    if (!current) return;
+    const docRef = current;
     await flushSave();
-    const r = await uploadTo(`/api/docs/${current.id}/import`, e.target);
-    if (r) {
-      loadingContent = true;
-      quill.setContents(quill.clipboard.convert({ html: r.content }), 'silent');
-      loadingContent = false;
+    const r = await uploadTo(`/api/docs/${docRef.id}/import`, e.target);
+    if (r && current === docRef) {
+      if (r.updatedAt) current.updatedAt = r.updatedAt;
+      const Delta = Quill.import('delta');
+      const end = Math.max(0, quill.getLength() - 1);
+      const inserted = quill.clipboard.convert({ html: r.appendedHtml || r.content });
+      const patch = new Delta().retain(end);
+      if (end > 0) patch.insert('\n');
+      quill.updateContents(patch.concat(inserted), 'user');
       toast('File content added to the end of the document.');
     }
   });
@@ -277,7 +357,10 @@
         const o = new Option(l, v, false, v === s.role);
         sel.add(o);
       });
-      sel.addEventListener('change', () => addShare(s.email, sel.value));
+      sel.addEventListener('change', async () => {
+        const ok = await addShare(s.email, sel.value);
+        if (!ok) sel.value = s.role;
+      });
       const rm = document.createElement('button');
       rm.type = 'button';
       rm.className = 'del';
@@ -302,7 +385,11 @@
       if (i >= 0) current.shares[i] = s; else current.shares.push(s);
       renderShares();
       $('share-email').value = '';
-    } catch (err) { $('share-error').textContent = err.message; }
+      return true;
+    } catch (err) {
+      $('share-error').textContent = err.message;
+      return false;
+    }
   }
 
   $('share-btn').addEventListener('click', async () => {
@@ -314,7 +401,11 @@
     renderShares();
     $('share-dialog').showModal();
   });
-  $('share-add').addEventListener('click', () => addShare($('share-email').value, $('share-role').value));
+  $('share-form').addEventListener('submit', (e) => {
+    e.preventDefault();
+    addShare($('share-email').value, $('share-role').value);
+  });
+  $('share-done').addEventListener('click', () => $('share-dialog').close());
 
   route();
 })();

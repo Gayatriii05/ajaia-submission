@@ -77,17 +77,17 @@
 
   <!-- Share dialog -->
   <dialog id="share-dialog">
-    <form method="dialog" class="dialog-body">
+    <form id="share-form" class="dialog-body">
       <h3>Share document</h3>
       <div class="row">
-        <input id="share-email" type="email" placeholder="bob@ajaia.test" list="user-options">
+        <input id="share-email" type="email" placeholder="bob@ajaia.test" list="user-options" aria-label="Collaborator email">
         <datalist id="user-options"></datalist>
-        <select id="share-role"><option value="editor">Can edit</option><option value="viewer">Can view</option></select>
-        <button id="share-add" type="button" class="primary">Add</button>
+        <select id="share-role" aria-label="Access role"><option value="editor">Can edit</option><option value="viewer">Can view</option></select>
+        <button id="share-add" type="submit" class="primary">Add</button>
       </div>
       <p id="share-error" class="error"></p>
       <ul id="share-list" class="sharelist"></ul>
-      <div class="row end"><button value="close">Done</button></div>
+      <div class="row end"><button type="button" id="share-done">Done</button></div>
     </form>
   </dialog>
 
